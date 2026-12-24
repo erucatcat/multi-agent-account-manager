@@ -11,8 +11,6 @@
       auto_alias: false,
       proxy_url: None,
       proxy_via_relay: false,
-      proxy_relay_url: None,
-      proxy_skip_system_proxy: false,
       proxy_pool_id: None,
       proxy_pool_node_id: None,
       proxy_session_nonce: None,
@@ -2515,3 +2513,84 @@
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+#[test]
+fn parse_at_mentions_supports_fullwidth_at_and_gemini_tag() {
+  let k_gem = AccountKey {
+    provider_id: ProviderId::gemini(),
+    uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+  };
+  let k_muse = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: "22222222-2222-4222-8222-222222222222".to_string(),
+  };
+  let members = vec![
+    (k_gem.clone(), "小王".to_string()),
+    (k_muse.clone(), "小王".to_string()),
+  ];
+
+  assert_eq!(
+    SessionManager::format_disambiguated_member_mention_token(&k_gem, "小王", &members),
+    "小王(Gemini)"
+  );
+  assert_eq!(
+    SessionManager::parse_at_mentions("请 ＠小王(Gemini) 帮忙看看", &members),
+    (false, vec![k_gem.clone()])
+  );
+  assert_eq!(
+    SessionManager::strip_routing_mentions("＠小王(Gemini) 帮我总结一下", &members),
+    "帮我总结一下"
+  );
+  assert_eq!(
+    SessionManager::parse_at_mentions("＠全体成员 请同步", &members),
+    (true, vec![])
+  );
+}
+
+#[test]
+fn group_knowledge_fingerprint_tracks_cue_role_prompt_and_peer_roles() {
+  let k1 = AccountKey {
+    provider_id: ProviderId::cue(),
+    uuid: "33333333-3333-4333-8333-333333333333".to_string(),
+  };
+  let k2 = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: "44444444-4444-4444-8444-444444444444".to_string(),
+  };
+  let mut group = GroupChatRecord {
+    id: "g-prof".to_string(),
+    name: "档案测试群".to_string(),
+    members: vec![k1.clone(), k2.clone()],
+    messages: Vec::new(),
+    thread_bindings: Vec::new(),
+    shared_context: String::new(),
+    shared_skills: Vec::new(),
+    member_roles: vec![GroupMemberRole {
+      member: k2.clone(),
+      role: "安全审计".to_string(),
+      cue_agent_uid: None,
+      work_note: String::new(),
+      work_note_updated_at_ms: 0,
+    }],
+    workflow_mode: GroupWorkflowMode::A2aRelay,
+    commander: None,
+    max_relay_hops: 2,
+    relay_templates: Vec::new(),
+    task_cards: Vec::new(),
+    cross_member_context: true,
+    allow_relay_return: true,
+    max_revisits_per_member: 1,
+    automation: crate::storage::GroupAutomationConfig::default(),
+    created_at_ms: 1,
+  };
+
+  let fp_none = SessionManager::compute_group_knowledge_fingerprint(&group, &k1, None);
+  let fp_prompt_a = SessionManager::compute_group_knowledge_fingerprint(&group, &k1, Some("你是架构师"));
+  let fp_prompt_b = SessionManager::compute_group_knowledge_fingerprint(&group, &k1, Some("你是测试工程师"));
+  assert_ne!(fp_none, fp_prompt_a);
+  assert_ne!(fp_prompt_a, fp_prompt_b);
+
+  group.member_roles[0].role = "后端研发".to_string();
+  let fp_peer_changed = SessionManager::compute_group_knowledge_fingerprint(&group, &k1, Some("你是测试工程师"));
+  assert_ne!(fp_prompt_b, fp_peer_changed);
+}

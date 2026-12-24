@@ -433,7 +433,7 @@ pub enum ComputerUseApprovalMode {
 
 impl Default for ComputerUseApprovalMode {
   fn default() -> Self {
-    Self::AutoGuiAskShell
+    Self::AlwaysAsk
   }
 }
 
@@ -480,7 +480,7 @@ impl Default for ComputerUseSettings {
   fn default() -> Self {
     Self {
       enabled: false,
-      approval_mode: ComputerUseApprovalMode::AutoGuiAskShell,
+      approval_mode: ComputerUseApprovalMode::AlwaysAsk,
       max_steps: default_computer_use_max_steps(),
       app_blocklist: default_computer_use_blocklist(),
       app_allowlist: Vec::new(),
@@ -677,6 +677,8 @@ pub struct LocalMcpServerConfig {
   #[serde(default = "default_local_mcp_port")]
   pub port: u16,
   #[serde(default)]
+  pub allow_lan: bool,
+  #[serde(default)]
   pub token: String,
 }
 
@@ -685,6 +687,7 @@ impl Default for LocalMcpServerConfig {
     Self {
       enabled: false,
       port: default_local_mcp_port(),
+      allow_lan: false,
       token: String::new(),
     }
   }
@@ -765,7 +768,7 @@ pub struct AppSettings {
   pub minimize_to_tray: bool,
   #[serde(default)]
   pub prevent_sleep: bool,
-  #[serde(default = "default_true")]
+  #[serde(default)]
   pub telemetry_enabled: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
@@ -834,7 +837,7 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
-      telemetry_enabled: true,
+      telemetry_enabled: false,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -1003,10 +1006,6 @@ pub struct AccountRecord {
   pub proxy_url: Option<String>,
   #[serde(default)]
   pub proxy_via_relay: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub proxy_relay_url: Option<String>,
-  #[serde(default)]
-  pub proxy_skip_system_proxy: bool,
   #[serde(default)]
   pub proxy_pool_id: Option<String>,
   #[serde(default)]
@@ -1992,7 +1991,14 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         dirty = true;
         continue;
       };
-      if parsed_url.scheme() != "https" || parsed_url.host_str().is_none_or(|h| h.trim().is_empty()) {
+      let host_ok = parsed_url
+        .host_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+      let scheme_ok = parsed_url.scheme() == "https"
+        || (parsed_url.scheme() == "http"
+          && host_ok.is_some_and(crate::sync_bundle::is_local_or_private_host));
+      if !scheme_ok || host_ok.is_none() {
         valid_custom_ids.remove(pid.as_str());
         dirty = true;
         continue;
@@ -2194,26 +2200,6 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       } else {
         false
       };
-      let proxy_relay_url = if proxy_pool_id.is_none() && proxy_url.is_some() && proxy_via_relay {
-        item_obj
-          .get("proxyRelayUrl")
-          .or_else(|| item_obj.get("proxy_relay_url"))
-          .and_then(|v| v.as_str())
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(ToString::to_string)
-      } else {
-        None
-      };
-      let proxy_skip_system_proxy = if proxy_pool_id.is_none() && proxy_url.is_some() && !proxy_via_relay {
-        item_obj
-          .get("proxySkipSystemProxy")
-          .or_else(|| item_obj.get("proxy_skip_system_proxy"))
-          .and_then(|v| v.as_bool())
-          .unwrap_or(false)
-      } else {
-        false
-      };
       let cue_agents = item_obj
         .get("cueAgents")
         .or_else(|| item_obj.get("cue_agents"))
@@ -2247,8 +2233,6 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         auto_alias,
         proxy_url,
         proxy_via_relay,
-        proxy_relay_url,
-        proxy_skip_system_proxy,
         proxy_pool_id,
         proxy_pool_node_id,
         proxy_session_nonce,
@@ -3686,10 +3670,7 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 }
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
-  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
-    let _ = storage.save(&mut store, MessageWrites::Unchanged);
-  }
+  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
@@ -4600,4 +4581,22 @@ mod tests {
     assert_eq!(gw.pools[0].model_alias, "muse-pool");
     assert_eq!(gw.pools[0].account_keys.len(), 1);
   }
+  #[test]
+  fn safe_defaults_disable_telemetry_auto_approve_and_computer_use() {
+    use super::{AppSettings, ComputerUseApprovalMode};
+    let defaults = AppSettings::default();
+    assert!(!defaults.telemetry_enabled);
+    assert!(!defaults.auto_approve);
+    assert!(!defaults.computer_use.enabled);
+    assert!(!defaults.computer_use.allow_remote_control);
+    assert_eq!(defaults.computer_use.approval_mode, ComputerUseApprovalMode::AlwaysAsk);
+
+    let deserialized: AppSettings = serde_json::from_str("{}").expect("empty settings json");
+    assert!(!deserialized.telemetry_enabled);
+    assert!(!deserialized.auto_approve);
+    assert!(!deserialized.computer_use.enabled);
+    assert!(!deserialized.computer_use.allow_remote_control);
+    assert_eq!(deserialized.computer_use.approval_mode, ComputerUseApprovalMode::AlwaysAsk);
+  }
+
 }
