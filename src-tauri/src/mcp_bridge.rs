@@ -1775,7 +1775,8 @@ impl LocalMcpServerRuntime {
     if !next_cfg.enabled {
       return;
     }
-    let bind_addr = format!("127.0.0.1:{}", next_cfg.port);
+    let bind_host = if next_cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let bind_addr = format!("{bind_host}:{}", next_cfg.port);
     let listener = match TcpListener::bind(&bind_addr).await {
       Ok(l) => l,
       Err(err) => {
@@ -2184,8 +2185,6 @@ mod tests {
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),
       proxy_via_relay: false,
-      proxy_relay_url: None,
-      proxy_skip_system_proxy: false,
       proxy_pool_id: None,
       proxy_pool_node_id: None,
       proxy_session_nonce: Some("secret-nonce".to_string()),

@@ -5,7 +5,6 @@ mod doc_extract;
 mod extensions;
 mod group_orchestrator;
 mod group_transport;
-mod hot_update;
 #[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
@@ -74,12 +73,9 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 }
 
 #[tauri::command]
-fn mark_manager_ui_painted(app: AppHandle) {
+fn mark_manager_ui_painted() {
   #[cfg(desktop)]
   MANAGER_UI_MOUNTED.store(true, Ordering::SeqCst);
-  if let Ok(dir) = app.path().app_data_dir() {
-    hot_update::mark_hot_bundle_boot_ok(&dir);
-  }
 }
 
 #[tauri::command]
@@ -104,8 +100,6 @@ async fn add_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
-  proxy_relay_url: Option<String>,
-  proxy_skip_system_proxy: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .add_account(
@@ -118,8 +112,6 @@ async fn add_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
-      proxy_relay_url.as_deref(),
-      proxy_skip_system_proxy,
     )
     .await
 }
@@ -137,8 +129,6 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
-  proxy_relay_url: Option<String>,
-  proxy_skip_system_proxy: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -151,8 +141,6 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
-      proxy_relay_url.as_deref(),
-      proxy_skip_system_proxy,
     )
     .await
 }
@@ -1452,8 +1440,6 @@ async fn test_account_proxy(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
-  proxy_relay_url: Option<String>,
-  proxy_skip_system_proxy: Option<bool>,
 ) -> Result<ProxyTestResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测试代理连接".to_string());
@@ -1467,8 +1453,6 @@ async fn test_account_proxy(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
-      proxy_relay_url.as_deref(),
-      proxy_skip_system_proxy,
     )
     .await
 }
@@ -2665,7 +2649,6 @@ async fn self_hosted_sync_auth(
   username: String,
   password: String,
   invite_code: Option<String>,
-  turnstile_token: Option<String>,
   sync_passphrase: String,
   is_register: bool,
   sync_realtime_enabled: Option<bool>,
@@ -2680,7 +2663,6 @@ async fn self_hosted_sync_auth(
       username,
       password,
       invite_code,
-      turnstile_token,
       sync_passphrase,
       is_register,
       sync_realtime_enabled.unwrap_or(true),
@@ -2726,7 +2708,6 @@ async fn self_hosted_sync_logout(
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn account_auth(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2735,22 +2716,13 @@ async fn account_auth(
   username: String,
   password: String,
   invite_code: Option<String>,
-  turnstile_token: Option<String>,
   is_register: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以登录叠号账号".to_string());
   }
   mgr
-    .account_auth(
-      &app,
-      server_url,
-      username,
-      password,
-      invite_code,
-      turnstile_token,
-      is_register,
-    )
+    .account_auth(&app, server_url, username, password, invite_code, is_register)
     .await
 }
 
@@ -3609,16 +3581,6 @@ async fn download_and_install_update(
 }
 
 #[tauri::command]
-async fn apply_frontend_hot_update(app: AppHandle) -> Result<InstallUpdateOutcome, String> {
-  hot_update::apply_frontend_hot_update(&app).await
-}
-
-#[tauri::command]
-async fn rollback_frontend_hot_update(app: AppHandle) -> Result<(), String> {
-  hot_update::rollback_frontend_hot_update(&app)
-}
-
-#[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
@@ -3673,20 +3635,11 @@ async fn join_lottery(
 }
 
 #[tauri::command]
-async fn get_server_turnstile_config(
-  manager: State<'_, Arc<SessionManager>>,
-  server_url: Option<String>,
-) -> Result<welfare::TurnstilePublicConfig, String> {
-  manager.get_server_turnstile_config(server_url).await
-}
-
-#[tauri::command]
 async fn send_account_email_code(
   manager: State<'_, Arc<SessionManager>>,
   email: String,
-  turnstile_token: Option<String>,
 ) -> Result<String, String> {
-  manager.send_account_email_code(email, turnstile_token).await
+  manager.send_account_email_code(email).await
 }
 
 #[tauri::command]
@@ -3848,25 +3801,6 @@ pub fn run() {
     });
 
   let builder = tauri::Builder::default();
-
-  let builder = builder.register_uri_scheme_protocol("hotdist", |ctx, req| {
-    if ctx.webview_label() != "manager" {
-      return tauri::http::Response::builder()
-        .status(403)
-        .body(Vec::new())
-        .expect("static 403 response");
-    }
-    let dir = match ctx.app_handle().path().app_data_dir() {
-      Ok(d) => d,
-      Err(_) => {
-        return tauri::http::Response::builder()
-          .status(404)
-          .body(Vec::new())
-          .expect("static 404 response");
-      }
-    };
-    hot_update::serve_hotdist_request(&dir, req.uri().path())
-  });
 
   #[cfg(desktop)]
   let builder = builder.register_uri_scheme_protocol("musespace", |_ctx, req| {
@@ -4523,8 +4457,6 @@ pub fn run() {
       reset_site_adapter_overrides,
       check_for_updates,
       download_and_install_update,
-      apply_frontend_hot_update,
-      rollback_frontend_hot_update,
       get_community_qr,
       get_special_thanks,
       get_sponsors,
@@ -4534,7 +4466,6 @@ pub fn run() {
       join_lottery,
       send_account_email_code,
       bind_account_email,
-      get_server_turnstile_config,
       window_control,
       open_external_url,
       export_sync_bundle,
