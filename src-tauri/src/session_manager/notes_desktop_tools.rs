@@ -2408,10 +2408,14 @@ impl SessionManager {
     }
     let parsed_url = Url::parse(raw_entry_url.trim())
       .map_err(|_| "请输入合法的 HTTPS 站点地址（例如 https://chatgpt.com/）".to_string())?;
-    if parsed_url.scheme() != "https"
-      || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
-    {
-      return Err("自定义站点仅支持 HTTPS 协议与有效域名".to_string());
+    let host_opt = parsed_url
+      .host_str()
+      .map(str::trim)
+      .filter(|h| !h.is_empty());
+    let allow_lan_http = parsed_url.scheme() == "http"
+      && host_opt.is_some_and(crate::sync_bundle::is_local_or_private_host);
+    if (parsed_url.scheme() != "https" && !allow_lan_http) || host_opt.is_none() {
+      return Err("自定义站点仅支持 HTTPS 协议或本机/局域网 HTTP 地址".to_string());
     }
     let short_name = raw_short_name
       .map(str::trim)

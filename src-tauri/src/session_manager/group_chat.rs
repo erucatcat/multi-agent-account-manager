@@ -160,6 +160,8 @@ impl SessionManager {
       "小豆"
     } else if provider_id.is_dot() {
       "Dot"
+    } else if provider_id.is_gemini() {
+      "Gemini"
     } else if provider_id.is_api() {
       "API"
     } else if provider_id.is_cli() {
@@ -231,7 +233,7 @@ impl SessionManager {
 
     let mut mentioned = Vec::new();
     for (idx, ch) in content.char_indices() {
-      if ch != '@' {
+      if ch != '@' && ch != '＠' {
         continue;
       }
       if idx > 0
@@ -242,7 +244,7 @@ impl SessionManager {
       {
         continue;
       }
-      let after = &content[idx + 1..];
+      let after = &content[idx + ch.len_utf8()..];
       if let Some((open_ch, close_ch)) = after
         .chars()
         .next()
@@ -328,7 +330,7 @@ impl SessionManager {
       let Some(ch) = rest.chars().next() else {
         break;
       };
-      if ch != '@' {
+      if ch != '@' && ch != '＠' {
         out.push(ch);
         cursor += ch.len_utf8();
         continue;
@@ -344,7 +346,7 @@ impl SessionManager {
         continue;
       }
 
-      let after = &content[cursor + 1..];
+      let after = &content[cursor + ch.len_utf8()..];
       let mut matched_len: Option<usize> = None;
       if let Some((open_ch, close_ch)) = after
         .chars()
@@ -411,7 +413,7 @@ impl SessionManager {
       }
 
       if let Some(m_len) = matched_len {
-        cursor += 1 + m_len;
+        cursor += ch.len_utf8() + m_len;
         while let Some(sep) = content[cursor..].chars().next() {
           if sep == ' ' || sep == '\t' || sep == '、' {
             cursor += sep.len_utf8();
@@ -438,7 +440,11 @@ impl SessionManager {
     }
   }
 
-  pub(super) fn compute_group_knowledge_fingerprint(group: &GroupChatRecord, member: &AccountKey) -> u64 {
+  pub(super) fn compute_group_knowledge_fingerprint(
+    group: &GroupChatRecord,
+    member: &AccountKey,
+    cue_agent_role_prompt: Option<&str>,
+  ) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -453,6 +459,18 @@ impl SessionManager {
     if let Some(role_entry) = group.member_roles.iter().find(|r| &r.member == member) {
       role_entry.role.hash(&mut hasher);
       role_entry.work_note.hash(&mut hasher);
+      role_entry.cue_agent_uid.hash(&mut hasher);
+    }
+    cue_agent_role_prompt.hash(&mut hasher);
+    for mr in &group.member_roles {
+      if &mr.member != member {
+        let peer_role = mr.role.trim();
+        if !peer_role.is_empty() {
+          mr.member.provider_id.as_str().hash(&mut hasher);
+          mr.member.uuid.hash(&mut hasher);
+          peer_role.hash(&mut hasher);
+        }
+      }
     }
     hasher.finish()
   }
@@ -1656,7 +1674,24 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    let all_group_members: Vec<(AccountKey, String)> = locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .map(|g| {
+        g.members
+          .iter()
+          .filter_map(|m| Self::resolve_member_alias_locked(locked, m).map(|a| (m.clone(), a)))
+          .collect::<Vec<_>>()
+      })
+      .unwrap_or_default();
+    let mention_pool = if all_group_members.is_empty() {
+      eligible_members
+    } else {
+      &all_group_members
+    };
+    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, mention_pool);
     if mention_all {
       return Ok(
         eligible_members
@@ -1928,7 +1963,7 @@ impl SessionManager {
             locked.store.group_chats[g_idx]
               .messages
               .iter()
-              .any(|m| m.id == *rid && (!m.content.trim().is_empty() || !m.media.is_empty()))
+              .any(|m| m.id == *rid && !m.content.trim().is_empty())
           })
           .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
@@ -2443,10 +2478,10 @@ impl SessionManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| m.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or("attachment");
-          let tagged = format!("{label} ({})", m.kind);
-          if !media_names.contains(&tagged) {
-            media_names.push(tagged);
+            .unwrap_or("attachment")
+            .to_string();
+          if !media_names.contains(&label) {
+            media_names.push(label);
           }
         }
       }
@@ -3013,7 +3048,7 @@ impl SessionManager {
         .and_then(|group| {
           let message = group.messages.iter().find(|m| m.id == msg_id && m.role == "assistant")?;
           let member_key = message.sender.clone()?;
-          if !member_key.provider_id.is_muse() && !member_key.provider_id.is_xiaodou() {
+          if !member_key.provider_id.is_muse() {
             return None;
           }
           let previous_status = message.status;
@@ -3060,44 +3095,23 @@ impl SessionManager {
         .try_lock()
         .map_err(|_| "该成员正在处理其他任务，请稍后再同步".to_string())?;
       let base_key = base_account_key(&member_key);
-      let is_xiaodou = member_key.provider_id.is_xiaodou();
-      let cookie_header = if is_xiaodou {
-        self
-          .read_xiaodou_cookie_header_for_key(app, &base_key)
-          .await
-          .unwrap_or_default()
-      } else {
-        self
-          .read_protocol_cookie_header_for_key(app, &base_key)
-          .await
-          .unwrap_or_default()
-      };
+      let cookie_header = self
+        .read_protocol_cookie_header_for_key(app, &base_key)
+        .await
+        .unwrap_or_default();
       if cookie_header.trim().is_empty() {
-        return Err(if is_xiaodou {
-          "未读取到小豆登录 Cookie，请先检查账号登录状态".to_string()
-        } else {
-          "未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string()
-        });
+        return Err("未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string());
       }
-      let outcome = if is_xiaodou {
-        crate::protocol_xiaodou::fetch_latest_reply_for_thread(
-          proxy_url.as_ref(),
-          &cookie_header,
-          bound_url.as_deref(),
-        )
-        .await
-      } else {
-        let session_id = bound_url
-          .as_deref()
-          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-        crate::protocol_muse::sync_session_reply_or_approval(
-          proxy_url.as_ref(),
-          &cookie_header,
-          session_id.as_deref(),
-        )
-        .await
-      };
-      match outcome {
+      let session_id = bound_url
+        .as_deref()
+        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
+      match crate::protocol_muse::sync_session_reply_or_approval(
+        proxy_url.as_ref(),
+        &cookie_header,
+        session_id.as_deref(),
+      )
+      .await
+      {
         crate::protocol_client::ProtocolOutcome::NeedsApproval {
           thread_url,
           approval,
@@ -4111,7 +4125,30 @@ impl SessionManager {
     let locked = self.inner.lock().await;
     let group = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
 
-    let fingerprint = Self::compute_group_knowledge_fingerprint(group, member_key);
+    let member_role_rec = group.member_roles.iter().find(|r| &r.member == member_key);
+    let my_role = member_role_rec
+      .map(|r| r.role.trim())
+      .filter(|r| !r.is_empty());
+    let cue_agent_role_prompt = if member_key.provider_id.is_cue() {
+      cue_role_uid_from_key(member_key)
+        .or_else(|| member_role_rec.and_then(|r| r.cue_agent_uid.as_deref()))
+        .and_then(|aid| {
+          Self::find_group_member_account_locked(&locked, member_key)
+            .and_then(|a| a.cue_agents.iter().find(|p| p.agent_uid == aid))
+        })
+        .and_then(|p| p.role_prompt.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    } else {
+      None
+    };
+
+    let fingerprint = Self::compute_group_knowledge_fingerprint(
+      group,
+      member_key,
+      cue_agent_role_prompt.as_deref(),
+    );
     let synced_key = (group_id.to_string(), member_key.clone());
     let context_sync = locked.group_context_synced.get(&synced_key)
       .filter(|(synced_view_id, _)| *synced_view_id == view_instance_id);
@@ -4153,25 +4190,6 @@ impl SessionManager {
         };
       }
       q
-    };
-
-    let member_role_rec = group.member_roles.iter().find(|r| &r.member == member_key);
-    let my_role = member_role_rec
-      .map(|r| r.role.trim())
-      .filter(|r| !r.is_empty());
-    let cue_agent_role_prompt = if member_key.provider_id.is_cue() {
-      cue_role_uid_from_key(member_key)
-        .or_else(|| member_role_rec.and_then(|r| r.cue_agent_uid.as_deref()))
-        .and_then(|aid| {
-          Self::find_group_member_account_locked(&locked, member_key)
-            .and_then(|a| a.cue_agents.iter().find(|p| p.agent_uid == aid))
-        })
-        .and_then(|p| p.role_prompt.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    } else {
-      None
     };
 
     let enabled_skills: Vec<&GroupSharedSkill> =
@@ -4244,7 +4262,7 @@ impl SessionManager {
       .and_then(|um| um.reply_to_id.as_deref())
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
     let quoted_block = quoted_msg_opt.and_then(|qm| {
-      let mut text_opt = if qm.role == "user" {
+      let text = if qm.role == "user" {
         let stripped = Self::strip_routing_mentions(&qm.content, &member_pairs);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
@@ -4254,29 +4272,7 @@ impl SessionManager {
         }
       } else {
         Self::sanitize_history_assistant_text_with_limit(&qm.content, 2000)
-      };
-      if !qm.media.is_empty() {
-        let media_summary = qm
-          .media
-          .iter()
-          .map(|m| {
-            let lbl = m
-              .name
-              .as_deref()
-              .map(str::trim)
-              .filter(|s| !s.is_empty())
-              .unwrap_or("attachment");
-            format!("{lbl} ({})", m.kind)
-          })
-          .collect::<Vec<_>>()
-          .join(", ");
-        let media_note = format!("[附带媒体: {media_summary}]");
-        text_opt = Some(match text_opt {
-          Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
-          _ => media_note,
-        });
-      }
-      let text = text_opt?;
+      }?;
       let speaker = if qm.role == "user" {
         "用户".to_string()
       } else {
@@ -4333,32 +4329,10 @@ impl SessionManager {
               && m.id != msg_id
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
-              && (!m.content.trim().is_empty() || !m.media.is_empty())
+              && !m.content.trim().is_empty()
           })
         {
-          let mut block_text = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000);
-          if !latest.media.is_empty() {
-            let media_summary = latest
-              .media
-              .iter()
-              .map(|m| {
-                let lbl = m
-                  .name
-                  .as_deref()
-                  .map(str::trim)
-                  .filter(|s| !s.is_empty())
-                  .unwrap_or("attachment");
-                format!("{lbl} ({})", m.kind)
-              })
-              .collect::<Vec<_>>()
-              .join(", ");
-            let media_note = format!("[产出媒体: {media_summary}]");
-            block_text = Some(match block_text {
-              Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
-              _ => media_note,
-            });
-          }
-          if let Some(full_text) = block_text {
+          if let Some(full_text) = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000) {
             seen_speakers.insert(base_mk);
             mentioned_msg_ids.insert(latest.id.clone());
             mentioned_blocks.push(if is_hark {
@@ -4399,7 +4373,17 @@ impl SessionManager {
             if bm == target_base || !seen_peers.insert(bm) {
               continue;
             }
-            peer_labels.push(Self::format_safe_speaker_label(raw_alias, Some(mk)));
+            let base_label = Self::format_safe_speaker_label(raw_alias, Some(mk));
+            let peer_role = group
+              .member_roles
+              .iter()
+              .find(|r| r.member == *mk)
+              .map(|r| r.role.trim())
+              .filter(|r| !r.is_empty());
+            peer_labels.push(match peer_role {
+              Some(role) => format!("{base_label}（{role}）"),
+              None => base_label,
+            });
             if peer_labels.len() >= 6 {
               break;
             }
@@ -4631,7 +4615,12 @@ impl SessionManager {
           }
         }
       }
-    } else if has_shared_ctx || !enabled_skills.is_empty() || my_role.is_some() || my_work_note.is_some() {
+    } else if has_shared_ctx
+      || !enabled_skills.is_empty()
+      || my_role.is_some()
+      || my_work_note.is_some()
+      || cue_agent_role_prompt.is_some()
+    {
       sys_sections.push("（请继续遵循本会话已提供的背景资料与输出规范）".to_string());
     }
 
@@ -4686,10 +4675,17 @@ impl SessionManager {
         .filter(|m| *m != member_key)
         .filter_map(|m| {
           Self::resolve_member_alias_locked(&locked, m).map(|a| {
-            format!(
-              "@「{}」",
-              Self::format_disambiguated_member_mention_token(m, &a, &member_pairs)
-            )
+            let token = Self::format_disambiguated_member_mention_token(m, &a, &member_pairs);
+            let peer_role = group
+              .member_roles
+              .iter()
+              .find(|r| r.member == *m)
+              .map(|r| r.role.trim())
+              .filter(|r| !r.is_empty());
+            match peer_role {
+              Some(role) => format!("@「{token}」（{role}）"),
+              None => format!("@「{token}」"),
+            }
           })
         })
         .collect::<Vec<_>>()
