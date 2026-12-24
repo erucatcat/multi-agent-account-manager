@@ -66,9 +66,9 @@ pub fn normalize_external_agent_input(
       let parsed = Url::parse(&candidate).map_err(|_| "API Base URL 格式无效".to_string())?;
       let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
       let is_local_http = parsed.scheme() == "http"
-        && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+        && crate::sync_bundle::is_local_or_private_host(&host);
       if parsed.scheme() != "https" && !is_local_http {
-        return Err("API Base URL 仅支持 https:// 或本机 http://localhost".to_string());
+        return Err("API Base URL 仅支持 https:// 或本机/局域网 http:// 地址".to_string());
       }
       if host.is_empty() {
         return Err("API Base URL 缺少有效主机名".to_string());
@@ -1639,4 +1639,60 @@ mod tests {
     assert!(messages[3]["content"].is_array());
     assert!(messages[4]["content"].is_array());
   }
+  #[test]
+  fn external_agent_allows_lan_http_and_rejects_public_http() {
+    let lan_ok = normalize_external_agent_input(
+      None,
+      ExternalAgentKind::OpenaiApi,
+      "LAN Ollama",
+      "http://192.168.1.20:11434/v1/",
+      "",
+      "qwen2.5",
+      "",
+      Vec::new(),
+      None,
+      "ollama",
+      false,
+      false,
+      None,
+    )
+    .expect("LAN HTTP should succeed");
+    assert_eq!(lan_ok.base_url, "http://192.168.1.20:11434/v1");
+
+    let tailscale_ok = normalize_external_agent_input(
+      None,
+      ExternalAgentKind::OpenaiApi,
+      "Tailscale vLLM",
+      "http://100.64.1.10:8000/v1",
+      "",
+      "llama3",
+      "",
+      Vec::new(),
+      None,
+      "custom",
+      false,
+      false,
+      None,
+    )
+    .expect("CGNAT/Tailscale HTTP should succeed");
+    assert_eq!(tailscale_ok.base_url, "http://100.64.1.10:8000/v1");
+
+    let public_err = normalize_external_agent_input(
+      None,
+      ExternalAgentKind::OpenaiApi,
+      "Public HTTP",
+      "http://8.8.8.8/v1",
+      "",
+      "gpt-4o",
+      "",
+      Vec::new(),
+      None,
+      "custom",
+      false,
+      false,
+      None,
+    );
+    assert!(public_err.is_err());
+  }
+
 }
